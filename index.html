@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <title>WebUSB RC-S380</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+  </head>
+  <body style="margin: 0">
+    <div style="display: flex; flex-direction: column; height: 100vh;">
+      <input type="hidden" id="enableLoop" value="false">
+      <button id="start">start</button>
+      <div id="log" style="overflow-y: scroll"></div>
+    </div>
+    <script>
+var exports = {};
+"use strict";
+var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.RCS380CommunicationError = exports.RCS380Driver = exports.RCS380Frame = exports.RCS380Packet = exports.FeliCaPacket = void 0;
+exports.sumUint8Array = sumUint8Array;
+exports.calculateChecksum = calculateChecksum;
+exports.equalUint8Array = equalUint8Array;
+exports.booleanToByteValue = booleanToByteValue;
+exports.numberTo2BytesLittleEndian = numberTo2BytesLittleEndian;
+exports.numberTo4BytesLittleEndian = numberTo4BytesLittleEndian;
+class FeliCaPacket {
+    constructor(payload) {
+        this.payload = payload;
+    }
+    static createFromPayloadWithLength(payload) {
+        const length = payload[0];
+        if (length !== payload.length) {
+            throw new Error('Invalid payload length');
+        }
+        return new FeliCaPacket(payload.slice(1, length));
+    }
+    getPayloadWithLength() {
+        return Uint8Array.of(this.payload.length + 1, ...this.payload);
+    }
+    getCommandCode() {
+        const commandCode = this.payload[0];
+        if (commandCode === undefined) {
+            throw new Error('Empty payload');
+        }
+        return commandCode;
+    }
+    static createPollingRequest(systemCode, requestCode, timeslot) {
+        return new FeliCaPacket(Uint8Array.of(0x00, ...systemCode, requestCode, timeslot));
+    }
+    parsePollingRequest() {
+        if (this.payload[0] !== 0x00) {
+            throw new Error('Invalid command code');
+        }
+        const systemCode = this.payload.slice(1, 3);
+        const requestCode = this.payload[3];
+        const timeslot = this.payload[4];
+        if (requestCode === undefined) {
+            throw new Error('Missing request code');
+        }
+        if (timeslot === undefined) {
+            throw new Error('Missing timeslot');
+        }
+        return { systemCode, requestCode, timeslot };
+    }
+    parsePollingResponse() {
+        if (this.payload[0] !== 0x01) {
+            throw new Error('Invalid command code');
+        }
+        const idm = this.payload.slice(1, 9);
+        const pmm = this.payload.slice(9, 17);
+        const responseData = this.payload.slice(17);
+        return { idm, pmm, responseData };
+    }
+}
+exports.FeliCaPacket = FeliCaPacket;
+class RCS380Packet {
+    constructor(payload) {
+        this.payload = payload;
+    }
+    createFrame() {
+        return RCS380Frame.createFromPacket(this.payload);
+    }
+    static createInSetRF(rf) {
+        return new RCS380Packet(Uint8Array.of(0xd6, 0x00, ...rf));
+    }
+    static createInSetProtocol(protocol) {
+        return new RCS380Packet(Uint8Array.of(0xd6, 0x02, ...protocol));
+    }
+    static createInCommRf(data, timeoutMs) {
+        const timeout = numberTo2BytesLittleEndian(Math.ceil(timeoutMs * 10)) || Uint8Array.of(0xff, 0xff);
+        return new RCS380Packet(Uint8Array.of(0xd6, 0x04, ...timeout, ...data));
+    }
+    static createSwitchRF(rfOn) {
+        return new RCS380Packet(Uint8Array.of(0xd6, 0x06, booleanToByteValue(rfOn)));
+    }
+    static createSetCommandType(commandType) {
+        return new RCS380Packet(Uint8Array.of(0xd6, 0x2a, commandType));
+    }
+    static createTgSetRF(rf) {
+        return new RCS380Packet(Uint8Array.of(0xd6, 0x40, ...rf));
+    }
+    // send_timeout_time_unit
+    // rf_off_error
+    // continuous_receive_mode
+    static createTgSetProtocol(protocol) {
+        return new RCS380Packet(Uint8Array.of(0xd6, 0x42, ...protocol));
+    }
+    static createTgCommRf(options) {
+        var _a, _b;
+        const guardTime = numberTo2BytesLittleEndian(Math.ceil(options.guardTime === undefined ? 500 : options.guardTime)) || Uint8Array.of(0xff, 0xff);
+        const sendTimeout = numberTo2BytesLittleEndian(Math.ceil(options.sendTimeout === undefined ? 0xffff : options.sendTimeout)) || Uint8Array.of(0xff, 0xff);
+        const mdaa = booleanToByteValue(options.mdaa || false);
+        const nfcaParams = ((_a = options.nfcaParams) === null || _a === void 0 ? void 0 : _a.length) === 6 ? options.nfcaParams : new Uint8Array(6);
+        const nfcfParams = ((_b = options.nfcfParams) === null || _b === void 0 ? void 0 : _b.length) === 18 ? options.nfcfParams : new Uint8Array(18);
+        const mfHalted = booleanToByteValue(options.mfHalted || false);
+        const arae = booleanToByteValue(options.arae || false);
+        const recvTimeout = numberTo2BytesLittleEndian(Math.ceil(options.recvTimeout === undefined ? 0 : options.recvTimeout)) || Uint8Array.of(0xff, 0xff);
+        const transmitData = options.transmitData || new Uint8Array();
+        return new RCS380Packet(Uint8Array.of(0xd6, 0x48, ...guardTime, ...sendTimeout, mdaa, ...nfcaParams, ...nfcfParams, mfHalted, arae, ...recvTimeout, ...transmitData));
+    }
+}
+exports.RCS380Packet = RCS380Packet;
+class RCS380Frame {
+    constructor(payload, durationMs = 0, requestFrame = undefined) {
+        this.payload = payload;
+        this.durationMs = durationMs;
+        this._isValidResponse = false;
+        if (requestFrame) {
+            this.validateWithRequestFrame(requestFrame);
+        }
+    }
+    static createAckFrame() {
+        return new RCS380Frame(Uint8Array.of(0x00, 0x00, 0xff, 0x00, 0xff, 0x00));
+    }
+    static createNackFrame() {
+        return new RCS380Frame(Uint8Array.of(0x00, 0x00, 0xff, 0xff, 0x00, 0x00));
+    }
+    static createFromPacket(packet) {
+        const length = Uint8Array.of((packet.length & 0xff), (packet.length >>> 8) & 0xff);
+        return new RCS380Frame(Uint8Array.of(0x00, 0x00, 0xff, 0xff, 0xff, ...length, calculateChecksum(length), ...packet, calculateChecksum(packet), 0x00));
+    }
+    validatePreamble() {
+        return this.payload[0] === 0x00;
+    }
+    validatePostamble() {
+        return this.payload[this.payload.length - 1] === 0x00;
+    }
+    validateStartOfPacketCode() {
+        return this.payload[1] === 0x00 &&
+            this.payload[2] === 0xff;
+    }
+    isAckFrame() {
+        return this.payload.length === 6 &&
+            this.validatePreamble() &&
+            this.validateStartOfPacketCode() &&
+            this.payload[3] === 0x00 &&
+            this.payload[4] === 0xff &&
+            this.validatePostamble();
+    }
+    isExtendedInformationFrame() {
+        return this.validatePreamble() &&
+            this.validateStartOfPacketCode() &&
+            this.payload[3] === 0xff &&
+            this.payload[4] === 0xff &&
+            this.validatePostamble();
+    }
+    getExtendedInformationFrameLength() {
+        return (this.payload[5] || 0) + ((this.payload[6] || 0) << 8);
+    }
+    getExtendedInformationFramePacket() {
+        return this.payload.slice(8, this.payload.length - 2);
+    }
+    validateExtendedInformationFrame() {
+        const lengthChecksum = sumUint8Array(this.payload.subarray(5, 8)) & 0xff;
+        const packetChecksum = sumUint8Array(this.payload.subarray(8)) & 0xff;
+        return this.isExtendedInformationFrame() &&
+            lengthChecksum === 0 &&
+            this.getExtendedInformationFramePacket().length === this.getExtendedInformationFrameLength() &&
+            packetChecksum === 0;
+    }
+    validateWithRequestFrame(request) {
+        const requestPacket = request.getExtendedInformationFramePacket();
+        const packet = this.getExtendedInformationFramePacket();
+        this._isValidResponse = this.validateExtendedInformationFrame() &&
+            request.validateExtendedInformationFrame() &&
+            requestPacket[0] !== undefined && requestPacket[0] + 1 === packet[0] &&
+            requestPacket[1] !== undefined && requestPacket[1] + 1 === packet[1];
+        return this._isValidResponse;
+    }
+    isValidResponse() {
+        return this._isValidResponse;
+    }
+}
+exports.RCS380Frame = RCS380Frame;
+class RCS380Driver {
+    constructor(device, loglevel = 30) {
+        this.device = device;
+        this.loglevel = loglevel;
+        this.maxReceiveSize = 290;
+    }
+    initDevice() {
+        return __awaiter(this, void 0, void 0, function* () {
+            yield this.device.open();
+            yield this.device.selectConfiguration(1);
+            yield this.device.claimInterface(0);
+            yield this.writeToDevice(RCS380Frame.createAckFrame().payload);
+            yield this.sendCommand(RCS380Packet.createSetCommandType(0x01).createFrame());
+            yield this.sendCommand(RCS380Packet.createSwitchRF(false).createFrame());
+        });
+    }
+    disconnectDevice() {
+        return __awaiter(this, void 0, void 0, function* () {
+            yield this.sendCommand(RCS380Packet.createSwitchRF(false).createFrame());
+            yield this.writeToDevice(RCS380Frame.createAckFrame().payload);
+            yield this.device.close();
+        });
+    }
+    sendCommand(packet) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const start = Date.now();
+            yield this.writeToDevice(packet.payload);
+            const ack = new RCS380Frame(yield this.readFromDevice(), Date.now() - start, packet);
+            if (!ack.isAckFrame()) {
+                // received garbage data
+                const ack = new RCS380Frame(yield this.readFromDevice(), Date.now() - start, packet);
+                if (!ack.isAckFrame()) {
+                    throw new Error('Failed to receive ACK frame from device');
+                }
+            }
+            return new RCS380Frame(yield this.readFromDevice(), Date.now() - start, packet);
+        });
+    }
+    readFromDevice() {
+        return __awaiter(this, void 0, void 0, function* () {
+            return this.device.transferIn(1, this.maxReceiveSize).then(result => {
+                if (result.data) {
+                    if (this.loglevel <= 10) {
+                        console.log('>>', new Uint8Array(result.data.buffer).toHex());
+                    }
+                    return new Uint8Array(result.data.buffer);
+                }
+                else {
+                    return new Uint8Array();
+                }
+            });
+        });
+    }
+    writeToDevice(data) {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (this.loglevel <= 10) {
+                console.log('<<', data.toHex());
+            }
+            yield this.device.transferOut(2, data.buffer);
+        });
+    }
+}
+exports.RCS380Driver = RCS380Driver;
+class RCS380CommunicationError {
+    constructor(message) {
+        this.message = message;
+    }
+    static fromHeader(header) {
+        const hex = header.toHex();
+        switch (hex) {
+            case '01000000':
+                return new RCS380CommunicationError("PROTOCOL_ERROR");
+            case '02000000':
+                return new RCS380CommunicationError("PARITY_ERROR");
+            case '04000000':
+                return new RCS380CommunicationError("CRC_ERROR");
+            case '08000000':
+                return new RCS380CommunicationError("COLLISION_ERROR");
+            case '10000000':
+                return new RCS380CommunicationError("OVERFLOW_ERROR");
+            case '40000000':
+                return new RCS380CommunicationError("TEMPERATURE_ERROR");
+            case '80000000':
+                return new RCS380CommunicationError("RECEIVE_TIMEOUT_ERROR");
+            case '00010000':
+                return new RCS380CommunicationError("CRYPTO1_ERROR");
+            case '00020000':
+                return new RCS380CommunicationError("RFCA_ERROR");
+            case '00040000':
+                return new RCS380CommunicationError("RF_OFF_ERROR");
+            case '00080000':
+                return new RCS380CommunicationError("TRANSMIT_TIMEOUT_ERROR");
+            case '00000080':
+                return new RCS380CommunicationError("RECEIVE_LENGTH_ERROR");
+            default:
+                return new RCS380CommunicationError(`UNKNOWN_ERROR: ${hex}`);
+        }
+    }
+}
+exports.RCS380CommunicationError = RCS380CommunicationError;
+function sumUint8Array(arr) {
+    return arr.reduce((a, b) => a + b, 0);
+}
+function calculateChecksum(arr) {
+    return (0x100 - (sumUint8Array(arr) & 0xff)) & 0xff;
+}
+function equalUint8Array(arr1, arr2) {
+    return arr1.length === arr2.length && arr1.every((val, index) => val === arr2[index]);
+}
+function booleanToByteValue(value) {
+    return value ? 0x01 : 0x00;
+}
+function numberTo2BytesLittleEndian(value) {
+    if (0 < value && value <= 0xffff) {
+        return Uint8Array.of(value & 0xff, (value >>> 8) & 0xff);
+    }
+}
+function numberTo4BytesLittleEndian(value) {
+    if (0 < value && value <= 0xffffffff) {
+        return Uint8Array.of(value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff, (value >>> 24) & 0xff);
+    }
+}
+function tgCommRf(rcs380_1, command_1, timeoutMs_1) {
+    return __awaiter(this, arguments, void 0, function* (rcs380, command, timeoutMs, sendTimeout = 0) {
+        const res = yield rcs380.sendCommand(RCS380Packet.createTgCommRf({
+            guardTime: sendTimeout !== 0 ? 500 : 0,
+            sendTimeout,
+            recvTimeout: timeoutMs,
+            transmitData: command,
+        }).createFrame());
+        if (!res.isValidResponse()) {
+            console.error('Invalid response received', res.payload.toHex());
+            return Uint8Array.of();
+        }
+        const packet = res.getExtendedInformationFramePacket().slice(2);
+        const header = packet.slice(3, 7);
+        if (!equalUint8Array(header, Uint8Array.fromHex('00000000'))) {
+            const error = RCS380CommunicationError.fromHeader(header);
+            if (error.message === "CRC_ERROR") {
+                return Uint8Array.of();
+            }
+            if (error.message === "RECEIVE_TIMEOUT_ERROR") {
+                return Uint8Array.of();
+            }
+            if (error.message === "RF_OFF_ERROR") {
+                return;
+            }
+            throw new Error(`Communication error: ${error.message}`);
+        }
+        return packet.slice(7);
+    });
+}
+function emulateCard(rcs380, initialRequest) {
+    return __awaiter(this, void 0, void 0, function* () {
+        let req = initialRequest;
+        let lastReceivedTime = Date.now();
+        while (true) {
+            let res = new Uint8Array();
+            let sendTimeoutMs = 0;
+            req = yield tgCommRf(rcs380, res, 1, sendTimeoutMs * 10000);
+            if (req === undefined) {
+                break;
+            }
+            if (req.length !== 0) {
+                const now = Date.now();
+                logger(`Received: ${FeliCaPacket.createFromPayloadWithLength(req).payload.toHex()} (${now - lastReceivedTime}ms)`);
+                lastReceivedTime = now;
+            }
+        }
+    });
+}
+
+// ---
+
+const startButtonElem = document.getElementById('start');
+const logElem = document.getElementById('log');
+const enableLoopElem = document.getElementById('enableLoop');
+
+function logger(msg) {
+  console.log(msg);
+  logElem.innerText += msg + '\n';
+  logElem.scrollTop = logElem.scrollHeight;
+}
+
+function enableLoop() {
+  if (isLoopEnabled()) {
+    return;
+  }
+  enableLoopElem.value = 'true';
+  startButtonElem.innerText = "stop";
+}
+
+function disableLoop() {
+  if (!isLoopEnabled()) {
+    return;
+  }
+  enableLoopElem.value = 'false';
+  startButtonElem.innerText = "start";
+}
+
+function isLoopEnabled() {
+  return enableLoopElem.value === 'true';
+}
+
+startButtonElem.addEventListener('click', async () => {
+  if (isLoopEnabled()) {
+    disableLoop();
+    return;
+  }
+  enableLoop();
+  let device;
+  try {
+    const usbDevice = await navigator.usb.requestDevice({ filters: [{
+      vendorId: 0x054c,
+    }]});
+    logger("open");
+    device = new RCS380Driver(usbDevice);
+    await device.initDevice();
+    await device.sendCommand(RCS380Packet.createTgSetRF(Uint8Array.of(0x08, 0x0c)).createFrame());
+    await device.sendCommand(RCS380Packet.createTgSetProtocol(Uint8Array.of(
+        0x00, 0x01, // send_timeout_time_unit
+        0x01, 0x01, // rf_off_error
+        0x02, 0x07, // continuous_receive_mode
+    )).createFrame());
+    logger("device initialized");
+  } catch (e) {
+    disableLoop();
+    alert(e);
+    logger(e);
+    return;
+  }
+  try {
+    while (isLoopEnabled()) {
+      const req = await tgCommRf(device, new Uint8Array(), 1000);
+      if (req && req.length !== 0) {
+        const now = Date.now();
+        logger('RF detected');
+        logger(`Received: ${FeliCaPacket.createFromPayloadWithLength(req).payload.toHex()}`);
+        await emulateCard(device, req);
+        logger(`RF off (${Date.now() - now}ms)\n`);
+      }
+    }
+  } catch (e) {
+    disableLoop();
+    alert(e);
+    logger(e);
+    try {
+      device.disconnectDevice();
+    } catch (e) {
+      alert(e);
+      logger(e);
+    }
+  }
+  disableLoop();
+});
+    </script>
+  </body>
+</html>
